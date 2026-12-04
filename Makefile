@@ -9,7 +9,7 @@ BUILD_DIR := build
 COMMON_DIR := common
 TEST_DIR := tests
 
-.PHONY: all debug release tsan issuer switch client epoll-echo test test-codec test-frame-buffer clean
+.PHONY: all debug release tsan issuer switch client epoll-echo test test-codec test-frame-buffer test-epoll test-epoll-run clean
 
 all: debug issuer switch client epoll-echo
 
@@ -77,6 +77,9 @@ $(BUILD_DIR)/epoll_echo: switch/epoll_echo.cpp \
 		$(COMMON_DIR)/frame_buffer.cpp \
 		-o $@
 
+$(BUILD_DIR)/epoll_echo_test: $(TEST_DIR)/epoll_echo_test.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(THREAD_FLAGS) $< -o $@
+
 $(BUILD_DIR)/codec_test: $(TEST_DIR)/codec_test.cpp \
                          $(COMMON_DIR)/codec.cpp \
                          $(COMMON_DIR)/codec.hpp \
@@ -105,13 +108,23 @@ client: $(BUILD_DIR)/client
 
 epoll-echo: $(BUILD_DIR)/epoll_echo
 
-test: test-codec test-frame-buffer
+test: test-codec test-frame-buffer test-epoll-run
 
 test-codec: $(BUILD_DIR)/codec_test
 	./$<
 
 test-frame-buffer: $(BUILD_DIR)/frame_buffer_test
 	./$<
+
+test-epoll: $(BUILD_DIR)/epoll_echo_test
+	./$<
+
+test-epoll-run: $(BUILD_DIR)/epoll_echo $(BUILD_DIR)/epoll_echo_test
+	@./$(BUILD_DIR)/epoll_echo & \
+	server_pid=$$!; \
+	trap 'kill $$server_pid 2>/dev/null || true' EXIT; \
+	sleep 1; \
+	./$(BUILD_DIR)/epoll_echo_test
 
 clean:
 	rm -rf $(BUILD_DIR)
