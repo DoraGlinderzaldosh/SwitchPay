@@ -114,7 +114,11 @@ int main() {
 
         cout << "New client connected\n";
 
-        thread worker(handleClient, client_fd);
+        thread worker([client_fd]() {
+            handleClient(client_fd);
+            close(client_fd);
+        });
+
         worker.detach();
     }
 
