@@ -1,10 +1,10 @@
+
 #include "frame_buffer.hpp"
 
 #include <iostream>
 #include <unordered_map>
 #include <vector>
 #include <cstdint>
-#include <cstring>
 #include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
@@ -14,13 +14,23 @@
 
 using namespace std;
 
+constexpr size_t HIGH_WATERMARK = 64 * 1024;
+constexpr size_t LOW_WATERMARK = 32 * 1024;
+constexpr size_t READ_BUDGET = 64 * 1024;
+constexpr size_t WRITE_BUDGET = 64 * 1024;
+
 struct Connection {
     int fd;
     FrameBuffer readBuffer;
     Bytes writeBuffer;
     size_t writeOffset = 0;
     bool peerClosed = false;
+    bool readPaused = false;
 };
+
+size_t pendingWriteBytes(const Connection& connection) {
+    return connection.writeBuffer.size() - connection.writeOffset;
+}
 
 bool setNonBlocking(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
@@ -31,33 +41,56 @@ bool setNonBlocking(int fd) {
     return fcntl(fd, F_SETFL, flags | O_NONBLOCK) != -1;
 }
 
-bool modifyEvents(int epoll_fd, int fd, bool writable) {
+bool modifyEvents(int epoll_fd, Connection& connection) {
     epoll_event event{};
-    event.events = EPOLLIN;
-    if(writable)
-    event.events |= EPOLLOUT;
-    event.data.fd = fd;
 
-    return epoll_ctl(epoll_fd, EPOLL_CTL_MOD, fd, &event) != -1;
+    if(!connection.peerClosed && !connection.readPaused) {
+        event.events |= EPOLLIN | EPOLLRDHUP;
+    }
+
+    if(pendingWriteBytes(connection) > 0)
+        event.events |= EPOLLOUT;
+
+    event.data.fd = connection.fd;
+
+    return epoll_ctl(
+        epoll_fd,
+        EPOLL_CTL_MOD,
+        connection.fd,
+        &event
+    ) != -1;
 }
 
-void closeConnection(int epoll_fd, int fd, unordered_map<int, Connection>& connections) {
+void closeConnection(
+    int epoll_fd,
+    int fd,
+    unordered_map<int, Connection>& connections
+) {
     epoll_ctl(epoll_fd, EPOLL_CTL_DEL, fd, nullptr);
     close(fd);
     connections.erase(fd);
 }
 
 bool flushWrites(int epoll_fd, Connection& connection) {
+    size_t written = 0;
+
     while(connection.writeOffset < connection.writeBuffer.size()) {
+        if(written >= WRITE_BUDGET)
+            break;
+
+        size_t remaining = connection.writeBuffer.size() - connection.writeOffset;
+        size_t amount = min(remaining, WRITE_BUDGET - written);
+
         ssize_t n = send(
             connection.fd,
             connection.writeBuffer.data() + connection.writeOffset,
-            connection.writeBuffer.size() - connection.writeOffset,
+            amount,
             MSG_NOSIGNAL
         );
 
         if(n > 0) {
             connection.writeOffset += n;
+            written += n;
             continue;
         }
 
@@ -73,11 +106,23 @@ bool flushWrites(int epoll_fd, Connection& connection) {
     if(connection.writeOffset == connection.writeBuffer.size()) {
         connection.writeBuffer.clear();
         connection.writeOffset = 0;
+    }
+    else if(connection.writeOffset >= 4096 &&
+            connection.writeOffset >= connection.writeBuffer.size() / 2) {
+        connection.writeBuffer.erase(
+            connection.writeBuffer.begin(),
+            connection.writeBuffer.begin() + connection.writeOffset
+        );
 
-        return modifyEvents(epoll_fd, connection.fd, false);
+        connection.writeOffset = 0;
     }
 
-    return modifyEvents(epoll_fd, connection.fd, true);
+    if(connection.readPaused &&
+       pendingWriteBytes(connection) <= LOW_WATERMARK) {
+        connection.readPaused = false;
+    }
+
+    return modifyEvents(epoll_fd, connection);
 }
 
 bool queueFrame(Connection& connection, const Bytes& body) {
@@ -95,16 +140,34 @@ bool queueFrame(Connection& connection, const Bytes& body) {
         body.end()
     );
 
+    if(pendingWriteBytes(connection) >= HIGH_WATERMARK)
+        connection.readPaused = true;
+
     return true;
 }
 
-bool readConnection(int epoll_fd, Connection& connection) {
-    uint8_t chunk[1024];
+bool readConnection(
+    int epoll_fd,
+    Connection& connection,
+    bool peerShutdown
+) {
+    if(connection.peerClosed || connection.readPaused)
+        return true;
 
-    while(true) {
-        ssize_t n = recv(connection.fd, chunk, sizeof(chunk), 0);
+    uint8_t chunk[1024];
+    size_t receivedBytes = 0;
+
+    while(receivedBytes < READ_BUDGET) {
+        size_t amount = min(
+            sizeof(chunk),
+            READ_BUDGET - receivedBytes
+        );
+
+        ssize_t n = recv(connection.fd, chunk, amount, 0);
 
         if(n > 0) {
+            receivedBytes += n;
+
             Bytes received(chunk, chunk + n);
             connection.readBuffer.append(received);
 
@@ -119,7 +182,13 @@ bool readConnection(int epoll_fd, Connection& connection) {
 
                 if(!queueFrame(connection, **frame))
                     return false;
+
+                if(connection.readPaused)
+                    break;
             }
+
+            if(connection.readPaused)
+                break;
 
             continue;
         }
@@ -132,25 +201,32 @@ bool readConnection(int epoll_fd, Connection& connection) {
         if(errno == EINTR)
             continue;
 
-        if(errno == EAGAIN || errno == EWOULDBLOCK)
+        if(errno == EAGAIN || errno == EWOULDBLOCK) {
+            if(peerShutdown)
+                connection.peerClosed = true;
+
             break;
+        }
 
         return false;
     }
 
-    if(!connection.writeBuffer.empty()) {
+    if(pendingWriteBytes(connection) > 0) {
         if(!flushWrites(epoll_fd, connection))
             return false;
     }
+    else if(!modifyEvents(epoll_fd, connection)) {
+        return false;
+    }
 
-    if(connection.peerClosed && connection.writeBuffer.empty())
+    if(connection.peerClosed && pendingWriteBytes(connection) == 0)
         return false;
 
     return true;
 }
 
 int main() {
-    int server_fd = socket(AF_INET, SOCK_STREAM, 0);
+    int server_fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
 
     if(server_fd == -1) {
         perror("socket");
@@ -161,12 +237,6 @@ int main() {
 
     if(setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) == -1) {
         perror("setsockopt");
-        close(server_fd);
-        return 1;
-    }
-
-    if(!setNonBlocking(server_fd)) {
-        perror("fcntl");
         close(server_fd);
         return 1;
     }
@@ -247,8 +317,11 @@ int main() {
                         break;
                     }
 
+                    Connection connection{};
+                    connection.fd = client_fd;
+
                     epoll_event client_event{};
-                    client_event.events = EPOLLIN;
+                    client_event.events = EPOLLIN | EPOLLRDHUP;
                     client_event.data.fd = client_fd;
 
                     if(epoll_ctl(
@@ -262,7 +335,7 @@ int main() {
                         continue;
                     }
 
-                    connections.try_emplace(client_fd, client_fd);
+                    connections.emplace(client_fd, std::move(connection));
                 }
 
                 continue;
@@ -273,19 +346,48 @@ int main() {
             if(it == connections.end())
                 continue;
 
+            Connection& connection = it->second;
             bool alive = true;
 
-            if(flags & EPOLLIN)
-                alive = readConnection(epoll_fd, it->second);
+            bool peerShutdown = flags & (EPOLLRDHUP | EPOLLHUP);
 
-            if(alive && (flags & EPOLLOUT))
-                alive = flushWrites(epoll_fd, it->second);
+            if(flags & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) {
+                alive = readConnection(
+                    epoll_fd,
+                    connection,
+                    peerShutdown
+                );
+            }
 
-            if(flags & (EPOLLERR | EPOLLHUP))
+            if(alive && (flags & EPOLLOUT)) {
+                if(pendingWriteBytes(connection) > 0)
+                    alive = flushWrites(epoll_fd, connection);
+            }
+
+            if(alive && (flags & EPOLLERR)) {
+                int error = 0;
+                socklen_t length = sizeof(error);
+
+                if(getsockopt(
+                    fd,
+                    SOL_SOCKET,
+                    SO_ERROR,
+                    &error,
+                    &length
+                ) == -1) {
+                    perror("getsockopt");
+                }
+                else if(error != 0) {
+                    cerr << "Socket error: " << error << '\n';
+                }
+
                 alive = false;
+            }
 
-            if(alive && it->second.peerClosed && it->second.writeBuffer.empty())
+            if(alive && connection.peerClosed &&
+               pendingWriteBytes(connection) == 0) {
                 alive = false;
+            }
 
             if(!alive)
                 closeConnection(epoll_fd, fd, connections);
