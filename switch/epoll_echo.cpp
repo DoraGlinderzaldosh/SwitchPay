@@ -1,4 +1,3 @@
-
 #include "frame_buffer.hpp"
 
 #include <iostream>

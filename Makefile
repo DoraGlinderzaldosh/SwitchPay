@@ -1,4 +1,3 @@
-
 CXX := g++
 CXXFLAGS := -std=c++23 -Wall -Wextra -Werror -g -O1
 RELEASE_FLAGS := -std=c++23 -Wall -Wextra -O2
